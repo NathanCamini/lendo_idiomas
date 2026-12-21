@@ -100,26 +100,91 @@ async function callAnthropic(system: string, user: string): Promise<string> {
   return data.content.map((c) => c.text ?? "").join("");
 }
 
-async function callOpenAICompatible(system: string, user: string): Promise<string> {
-  const base = (env("OPENAI_BASE_URL") ?? "https://api.openai.com/v1").replace(/\/$/, "");
+async function callOpenAICompatible(
+  system: string,
+  user: string,
+  base: string,
+  model: string,
+  key?: string,
+  label = "OpenAI",
+): Promise<string> {
   const headers: Record<string, string> = { "content-type": "application/json" };
-  if (env("OPENAI_API_KEY")) headers.authorization = `Bearer ${env("OPENAI_API_KEY")}`;
-  const res = await fetch(`${base}/chat/completions`, {
+  if (key) headers.authorization = `Bearer ${key}`;
+  const res = await fetch(`${base.replace(/\/$/, "")}/chat/completions`, {
     method: "POST",
     headers,
     body: JSON.stringify({
-      model: env("OPENAI_MODEL") ?? "gpt-4o-mini",
+      model,
       temperature: 0.2,
+      max_tokens: 2000,
       messages: [
         { role: "system", content: system },
         { role: "user", content: user },
       ],
     }),
   });
-  if (!res.ok) throw new Error(`OpenAI ${res.status}: ${(await res.text()).slice(0, 300)}`);
+  if (!res.ok) throw new Error(`${label} ${res.status}: ${(await res.text()).slice(0, 300)}`);
   const data = (await res.json()) as { choices: { message: { content: string } }[] };
   return data.choices[0]?.message?.content ?? "";
 }
+
+const CF_DEFAULT_MODEL = "@cf/google/gemma-4-26b-a4b-it";
+
+/** Workers AI pelo binding "AI" (só existe quando o app roda no Cloudflare). Gratuito: 10.000 neurons/dia. */
+async function callWorkersAIBinding(system: string, user: string): Promise<string> {
+  const ctx = (globalThis as Record<symbol, unknown>)[Symbol.for("__cloudflare-context__")] as
+    | { env?: { AI?: { run: (model: string, input: unknown) => Promise<unknown> } } }
+    | undefined;
+  const ai = ctx?.env?.AI;
+  if (!ai) throw new Error("sem binding AI");
+  const out = (await ai.run(env("CF_AI_MODEL") ?? CF_DEFAULT_MODEL, {
+    messages: [
+      { role: "system", content: system },
+      { role: "user", content: user },
+    ],
+    max_tokens: 2000,
+    temperature: 0.2,
+  })) as { response?: unknown; choices?: { message: { content: string } }[] };
+  if (out.choices?.[0]) return out.choices[0].message.content;
+  return typeof out.response === "string" ? out.response : JSON.stringify(out.response ?? out);
+}
+
+type Provider = { name: string; available: () => boolean; run: (system: string, user: string) => Promise<string> };
+
+// Ordem de tentativa. Se um falhar (ex.: cota gratuita do dia acabou), passa para o próximo.
+const PROVIDERS: Provider[] = [
+  { name: "anthropic", available: () => !!env("ANTHROPIC_API_KEY"), run: callAnthropic },
+  {
+    name: "gemini",
+    available: () => !!env("GEMINI_API_KEY"),
+    run: (s, u) =>
+      callOpenAICompatible(s, u, "https://generativelanguage.googleapis.com/v1beta/openai", env("GEMINI_MODEL") ?? "gemini-flash-lite-latest", env("GEMINI_API_KEY"), "Gemini"),
+  },
+  {
+    name: "groq",
+    available: () => !!env("GROQ_API_KEY"),
+    run: (s, u) =>
+      callOpenAICompatible(s, u, "https://api.groq.com/openai/v1", env("GROQ_MODEL") ?? "llama-3.3-70b-versatile", env("GROQ_API_KEY"), "Groq"),
+  },
+  {
+    name: "openai",
+    available: () => !!(env("OPENAI_API_KEY") || env("OPENAI_BASE_URL")),
+    run: (s, u) =>
+      callOpenAICompatible(s, u, env("OPENAI_BASE_URL") ?? "https://api.openai.com/v1", env("OPENAI_MODEL") ?? "gpt-4o-mini", env("OPENAI_API_KEY")),
+  },
+  {
+    name: "cloudflare",
+    available: () => !!(globalThis as Record<symbol, unknown>)[Symbol.for("__cloudflare-context__")],
+    run: callWorkersAIBinding,
+  },
+  {
+    // Workers AI via API REST: permite usar a cota gratuita do Cloudflare também no Docker.
+    name: "cloudflare-api",
+    available: () => !!(env("CLOUDFLARE_ACCOUNT_ID") && env("CLOUDFLARE_API_TOKEN")),
+    run: (s, u) =>
+      callOpenAICompatible(s, u, `https://api.cloudflare.com/client/v4/accounts/${env("CLOUDFLARE_ACCOUNT_ID")}/ai/v1`, env("CF_AI_MODEL") ?? CF_DEFAULT_MODEL, env("CLOUDFLARE_API_TOKEN"), "Workers AI"),
+  },
+];
 
 /** Tradução gratuita (sem chave) — endpoint público do Google Tradutor, com MyMemory de reserva. */
 export async function freeTranslate(text: string, from: string): Promise<string> {
@@ -179,12 +244,18 @@ export async function analyze(input: AnalyzeInput): Promise<Analysis> {
     .map((t) => t.text);
   const { system, user } = buildPrompt(input, wordList);
 
-  if (env("ANTHROPIC_API_KEY")) {
-    return sanitize(parseJson(await callAnthropic(system, user)), wordList.length, "anthropic");
+  const errors: string[] = [];
+  for (const p of PROVIDERS) {
+    if (!p.available()) continue;
+    try {
+      const result = sanitize(parseJson(await p.run(system, user)), wordList.length, p.name);
+      if (result.translation) return result;
+      errors.push(`${p.name}: resposta vazia`);
+    } catch (e) {
+      errors.push(`${p.name}: ${e instanceof Error ? e.message.slice(0, 120) : String(e)}`);
+    }
   }
-  if (env("OPENAI_API_KEY") || env("OPENAI_BASE_URL")) {
-    return sanitize(parseJson(await callOpenAICompatible(system, user)), wordList.length, "openai");
-  }
+
   let translation = "";
   try {
     translation = await freeTranslate(input.text, input.lang);
@@ -198,6 +269,8 @@ export async function analyze(input: AnalyzeInput): Promise<Analysis> {
     examples: [],
     vocabulary: [],
     provider: "basico",
-    note: "Modo básico: tradução automática gratuita e detecção simples de phrasal verbs (inglês) e verbos separáveis (alemão). Configure ANTHROPIC_API_KEY (ou OPENAI_API_KEY / OPENAI_BASE_URL para Ollama) para dicas, exemplos e marcação completa de expressões.",
+    note: errors.length
+      ? `Modo básico (a IA não respondeu: ${errors.join(" | ")}). Se a cota gratuita do dia acabou, ela volta amanhã.`
+      : "Modo básico: tradução automática gratuita e detecção simples de expressões. Configure uma IA gratuita (veja o README: GEMINI_API_KEY, GROQ_API_KEY ou Workers AI do Cloudflare) para dicas, exemplos e marcação completa.",
   };
 }

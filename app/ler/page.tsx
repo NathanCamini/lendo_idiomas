@@ -33,7 +33,8 @@ async function fetchAnalysis(lang: string, unit: Unit, prev?: string, next?: str
       .then(async (r) => {
         const data = await r.json();
         if (!r.ok) throw new Error(data.error || `Erro ${r.status}`);
-        await setCachedAnalysis(lang, unit.text, data);
+        // o modo básico não vai para o cache, para a IA tentar de novo depois
+        if (data.provider !== "basico") await setCachedAnalysis(lang, unit.text, data);
         return data as Analysis;
       })
       .finally(() => inflight.delete(key));

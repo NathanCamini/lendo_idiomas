@@ -24,16 +24,21 @@ npm install
 npm run dev
 ```
 
-## Tradução e dicas (IA)
+## Tradução e dicas (IA) — dá para usar de graça
 
-| Configuração (.env) | O que você ganha |
-|---|---|
-| nenhuma | **Modo básico**: tradução gratuita (Google Tradutor público), phrasal verbs comuns (inglês) e partículas de verbos separáveis (alemão) |
-| `ANTHROPIC_API_KEY` | Tradução, dicas, exemplos, vocabulário e marcação completa de expressões com Claude |
-| `OPENAI_API_KEY` | O mesmo, via OpenAI |
-| `OPENAI_BASE_URL` + `OPENAI_MODEL` | Qualquer API compatível, inclusive **Ollama** local (`http://host.docker.internal:11434/v1`) |
+O app tenta as IAs configuradas em ordem. Se uma falhar (por exemplo, porque a cota grátis do dia acabou), ele passa para a próxima. Se todas falharem, cai no modo básico. Cada frase analisada fica guardada no navegador, então a mesma frase não gasta cota de novo.
 
-As análises ficam em cache no navegador, então cada frase só é analisada uma vez.
+| Opção | Custo | Como ativar |
+|---|---|---|
+| **Cloudflare Workers AI** (Gemma 4) | Grátis: 10.000 neurons/dia, cerca de 300 a 400 frases | No deploy do Cloudflare funciona **sozinho**, sem chave. No Docker: `CLOUDFLARE_ACCOUNT_ID` + `CLOUDFLARE_API_TOKEN` |
+| **Google Gemini** (Flash-Lite) | Plano grátis, sem cartão | `GEMINI_API_KEY`, criada em https://aistudio.google.com/apikey |
+| **Groq** (Llama 3.3 70B) | Plano grátis, sem cartão | `GROQ_API_KEY`, criada em https://console.groq.com/keys |
+| Claude / OpenAI / Ollama | Pagos ou locais | `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `OPENAI_BASE_URL` |
+| nenhuma | Grátis | **Modo básico**: tradução automática e só phrasal verbs comuns (inglês) e verbos separáveis (alemão) |
+
+Dica: configure o Gemini e mantenha o Workers AI como reserva. Assim, quando uma das cotas acabar, a outra continua funcionando.
+
+No Cloudflare, as chaves ficam em **Workers & Pages → lendooutrosidiomas → Settings → Variables and Secrets**.
 
 ## Atalhos
 
